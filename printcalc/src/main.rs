@@ -176,6 +176,46 @@ enum Command {
     Man,
 }
 
+/// clap_complete's zsh script gives the optional `[FILE]` positional slot 1
+/// and the subcommands slot 2, so `printcalc p<Tab>` only completes files and
+/// subcommands appear only after a file. Merge both into slot 1 and shift the
+/// subcommand dispatch to match. If clap_complete's output ever changes shape
+/// and a pattern no longer matches, the script is returned unmodified.
+fn patch_zsh_completions(script: String) -> String {
+    const COMMANDS_SLOT: &str = "\":: :_printcalc_commands\" \\\n";
+    const DISPATCH: [&str; 3] = [
+        "words=($line[2] \"${words[@]}\")",
+        "curcontext=\"${curcontext%:*:*}:printcalc-command-$line[2]:\"",
+        "case $line[2] in",
+    ];
+    const ENTRY: &str = "if [ \"$funcstack[1]\" = \"_printcalc\" ]; then";
+    const HELPER: &str = "(( $+functions[_printcalc_files_or_commands] )) ||\n\
+_printcalc_files_or_commands() {\n    _alternative \\\n        'commands:command:_printcalc_commands' \\\n        'files:file:_files'\n}\n\n";
+
+    let is_file_slot = |l: &str| l.starts_with("'::file -- ") && l.ends_with(":_files' \\");
+    let patched_ok = script.lines().filter(|l| is_file_slot(l)).count() == 1
+        && script.contains(COMMANDS_SLOT)
+        && script.contains(ENTRY)
+        && DISPATCH.iter().all(|d| script.contains(d));
+    if !patched_ok {
+        return script;
+    }
+
+    let mut out: String = script
+        .split_inclusive('\n')
+        .filter(|l| !is_file_slot(l.trim_end_matches('\n')))
+        .collect();
+    out = out.replacen(
+        COMMANDS_SLOT,
+        "\":: :_printcalc_files_or_commands\" \\\n",
+        1,
+    );
+    for d in DISPATCH {
+        out = out.replacen(d, &d.replace("$line[2]", "$line[1]"), 1);
+    }
+    out.replacen(ENTRY, &format!("{HELPER}{ENTRY}"), 1)
+}
+
 fn main() {
     let cli = Cli::parse();
     let interactive = !cli.no_input;
@@ -190,6 +230,9 @@ fn main() {
             // shouldn't look like a crash.
             let mut out = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "printcalc", &mut out);
+            if shell == Shell::Zsh {
+                out = patch_zsh_completions(String::from_utf8_lossy(&out).into_owned()).into_bytes();
+            }
             std::io::Write::write_all(&mut std::io::stdout(), &out).map_err(|e| e.into())
         }
         Some(Command::Man) => {
@@ -252,4 +295,22 @@ fn job_input(
         grams,
         ml,
     }))
+}
+
+#[cfg(test)]
+mod zsh_completion_tests {
+    use super::*;
+
+    #[test]
+    fn zsh_script_offers_subcommands_in_first_slot() {
+        let mut out = Vec::new();
+        clap_complete::generate(Shell::Zsh, &mut Cli::command(), "printcalc", &mut out);
+        let raw = String::from_utf8(out).unwrap();
+        assert!(raw.contains("'::file -- "), "clap output changed; revisit patch");
+        let patched = patch_zsh_completions(raw);
+        assert!(!patched.contains("'::file -- "));
+        assert!(patched.contains("_printcalc_files_or_commands"));
+        assert!(patched.contains("case $line[1] in"));
+        assert!(patched.find("_printcalc_files_or_commands() {") < patched.find("if [ \"$funcstack[1]\""));
+    }
 }
